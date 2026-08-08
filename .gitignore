@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+
+# CAD export artifacts (regenerate from source scripts)
+*.step
+*.stp
+*.stl
+*.3mf
+*.glb
+*.gltf
