@@ -24,6 +24,7 @@ from parameters import (
     LID_BARRIER_PROTRUSION,
     LID_BARRIER_TOTAL_HEIGHT,
     LID_BARRIER_ABOVE_TOP,
+    LID_LIP_CORNER_MARGIN,
 )
 
 # At exactly LID_LIP_PROTRUSION, the chamfer would consume the lip block's
@@ -194,8 +195,16 @@ def build_box() -> BuildPart:
         front_inner_y = -(LENGTH / 2 - OUTER_WALL_THICKNESS)
         back_inner_y = LENGTH / 2 - OUTER_WALL_THICKNESS
         right_inner_x = WIDTH / 2 - OUTER_WALL_THICKNESS
-        add(_build_lip(front_inner_y, sign=1, axis="y").part, mode=Mode.ADD)
-        add(_build_lip(back_inner_y, sign=-1, axis="y").part, mode=Mode.ADD)
+
+        # Front/back lips are shifted from the wall's midpoint (X=0) toward
+        # the right wall, rather than staying centered on the opening — see
+        # LID_LIP_CORNER_MARGIN in parameters.py for why. `along` is clamped
+        # to the wall's straight run (short of the rounded corner at
+        # WIDTH/2 - CORNER_RADIUS) by that same margin.
+        front_back_lip_along = (WIDTH / 2 - CORNER_RADIUS) - LID_LIP_CORNER_MARGIN - LID_LIP_LENGTH / 2
+
+        add(_build_lip(front_inner_y, sign=1, axis="y", along=front_back_lip_along).part, mode=Mode.ADD)
+        add(_build_lip(back_inner_y, sign=-1, axis="y", along=front_back_lip_along).part, mode=Mode.ADD)
         add(_build_lip(right_inner_x, sign=-1, axis="x").part, mode=Mode.ADD)
 
         # Fuse the barrier into the box as a single solid part. All of its
