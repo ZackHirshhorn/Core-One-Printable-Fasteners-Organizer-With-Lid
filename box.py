@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from build123d import Axis, Box, BuildPart, BuildSketch, GeomType, GridLocations, Kind, Locations, Plane, Rectangle, RectangleRounded, add, chamfer, extrude, offset, Mode
+from build123d import Axis, Box, BuildPart, BuildSketch, GeomType, GridLocations, Kind, Locations, Plane, Rectangle, RectangleRounded, add, chamfer, extrude, fillet, offset, Mode
 
 from parameters import (
     WIDTH,
@@ -81,16 +81,37 @@ FLOOR_THICKNESS = 2
 # other three walls.
 LEFT_WALL_TOP = HEIGHT - (LID_THICKNESS + LID_TOP_CLEARANCE + LID_LIP_HEIGHT)
 
+# Same precision-boundary backoff as _LIP_CHAMFER: at exactly LID_BARRIER_
+# PROTRUSION, the chamfer would consume the barrier's full width right at
+# its base, another OCCT numerical edge case.
+_BARRIER_CHAMFER = LID_BARRIER_PROTRUSION - 0.001
+
+# Softens the two exposed vertical corners on the barrier's outer face (the
+# ones a hand would actually touch) — purely cosmetic/hand-feel, not needed
+# for printability.
+_BARRIER_CORNER_FILLET = 0.5
+
+
+BARRIER_TOP = LEFT_WALL_TOP + LID_BARRIER_ABOVE_TOP
+BARRIER_BOTTOM = BARRIER_TOP - LID_BARRIER_TOTAL_HEIGHT
+
 
 def build_barrier() -> BuildPart:
-    """Stop block on the outside of the opening — a plain rectangular
-    protrusion, not an overhang lip. Standalone part, not fused to the box.
-    LID_BARRIER_TOTAL_HEIGHT tall, topping out LID_BARRIER_ABOVE_TOP above
-    the left wall's actual (lowered) top.
+    """Stop block on the outside of the opening, as a plain unfinished
+    block — fused into the box as a single solid part. LID_BARRIER_
+    TOTAL_HEIGHT tall, topping out LID_BARRIER_ABOVE_TOP above the left
+    wall's actual (lowered) top.
+
+    All chamfering/filleting is deliberately left to build_box() instead of
+    done here: the ramp and outer-corner fillet both crowd the same small
+    area as the wall-seam fillet (see build_box()), and OCCT's fillet solver
+    fails outright on the seam once that nearby geometry already exists —
+    even at a trivial radius, not just a too-large one. Applying the
+    seam fillet to a plain block first, before the ramp/corner treatments
+    exist, avoids the conflict.
     """
-    barrier_top = LEFT_WALL_TOP + LID_BARRIER_ABOVE_TOP
     with BuildPart() as barrier:
-        with Locations((-WIDTH / 2 - LID_BARRIER_PROTRUSION / 2, 0, barrier_top - LID_BARRIER_TOTAL_HEIGHT / 2)):
+        with Locations((-WIDTH / 2 - LID_BARRIER_PROTRUSION / 2, 0, BARRIER_TOP - LID_BARRIER_TOTAL_HEIGHT / 2)):
             Box(LID_BARRIER_PROTRUSION, LID_LIP_LENGTH, LID_BARRIER_TOTAL_HEIGHT)
     return barrier
 
@@ -177,8 +198,107 @@ def build_box() -> BuildPart:
         add(_build_lip(back_inner_y, sign=-1, axis="y").part, mode=Mode.ADD)
         add(_build_lip(right_inner_x, sign=-1, axis="x").part, mode=Mode.ADD)
 
-        # Fuse the barrier into the box as a single solid part.
+        # Fuse the barrier into the box as a single solid part. All of its
+        # chamfering/filleting happens here, in this order, rather than in
+        # build_barrier() — see that function's docstring for why.
         add(build_barrier().part, mode=Mode.ADD)
+
+        # 1. Streamline the barrier into the wall: below LEFT_WALL_TOP, the
+        # wall is still solid behind the barrier, so its side faces meet the
+        # wall's flat face in a sharp concave step. That step only exists
+        # once the two are fused — build_barrier() alone has no wall to meet.
+        # Above LEFT_WALL_TOP the opening cut has already removed the wall
+        # there, so there's no step to round. Must run before the ramp/
+        # corner treatments below: once those exist nearby, OCCT's fillet
+        # solver fails on this seam outright, at any radius.
+        barrier_wall_seam_x = -WIDTH / 2
+        barrier_seam_edges = box.edges().filter_by(
+            lambda e: (
+                abs(e.center().X - barrier_wall_seam_x) < 1e-6
+                and abs(abs(e.center().Y) - LID_LIP_LENGTH / 2) < 1e-6
+                and e.center().Z < LEFT_WALL_TOP - 1e-6
+            )
+        )
+        fillet(barrier_seam_edges, radius=_BARRIER_CORNER_FILLET)
+
+        # 1b. The same two inner corners, continued above LEFT_WALL_TOP: no
+        # wall to streamline into up there, just a plain fillet on the
+        # barrier's own corner. Also has to run before the ramp/corner
+        # treatments below, same reason as step 1.
+        barrier_top_edges = box.edges().filter_by(
+            lambda e: (
+                abs(e.center().X - barrier_wall_seam_x) < 1e-6
+                and abs(abs(e.center().Y) - LID_LIP_LENGTH / 2) < 1e-6
+                and e.center().Z > LEFT_WALL_TOP + 1e-6
+            )
+        )
+        fillet(barrier_top_edges, radius=_BARRIER_CORNER_FILLET)
+
+        # 2. Ramp the barrier's bottom-outer edge, self-supporting like the
+        # retaining lips: flush with the wall at the very bottom, reaching
+        # full LID_BARRIER_PROTRUSION reach a short climb up, then flat to
+        # the top. Without this the barrier is a flat, unsupported overhang
+        # starting mid-air at its base — nothing else in the model occupies
+        # the space below it, outside the box's own footprint.
+        barrier_outer_x = -WIDTH / 2 - LID_BARRIER_PROTRUSION
+        barrier_ramp_edge = box.edges().filter_by(
+            lambda e: abs(e.center().X - barrier_outer_x) < 1e-6 and abs(e.center().Z - BARRIER_BOTTOM) < 1e-6
+        )
+        chamfer(barrier_ramp_edge, length=_BARRIER_CHAMFER)
+
+        # 3. The two vertical edges where the (now-ramped) outer face meets
+        # each end face — the barrier's only genuinely external corners;
+        # the other two verticals sit flush against the wall (handled in
+        # step 1 above).
+        barrier_corner_edges = box.edges().filter_by(
+            lambda e: (
+                abs(e.center().X - barrier_outer_x) < 1e-6
+                and abs(abs(e.center().Y) - LID_LIP_LENGTH / 2) < 1e-6
+            )
+        )
+        fillet(barrier_corner_edges, radius=_BARRIER_CORNER_FILLET)
+
+        # Where the front/back walls' rounded corners meet the left wall:
+        # the lid-channel opening cut removes the entire rounded-corner
+        # region down to LEFT_WALL_TOP, so the step back up to full HEIGHT
+        # lands right where the straight run of the front/back wall begins
+        # (WIDTH/2 - CORNER_RADIUS in from the side). At each of the two
+        # corners, this is the horizontal edge along the bottom of that
+        # step — where the lowered corner's top surface meets the step —
+        # not the two vertical edges bounding the step's sides.
+        wall_step_x = -(WIDTH / 2 - CORNER_RADIUS)
+
+        def _is_left_corner_step_bottom_edge(e):
+            if e.geom_type != GeomType.LINE:
+                return False
+            verts = e.vertices()
+            return (
+                len(verts) == 2
+                and all(abs(v.Z - LEFT_WALL_TOP) < 1e-6 for v in verts)
+                and abs(e.center().X - wall_step_x) < 1e-6
+            )
+
+        left_corner_step_bottom_edges = box.edges().filter_by(_is_left_corner_step_bottom_edge)
+        fillet(left_corner_step_bottom_edges, radius=1)
+
+        # The mirror-image horizontal edge at the top of the same step —
+        # where the still-full-height wall's top surface meets the step.
+        def _is_left_corner_step_top_edge(e):
+            if e.geom_type != GeomType.LINE:
+                return False
+            verts = e.vertices()
+            return (
+                len(verts) == 2
+                and all(abs(v.Z - HEIGHT) < 1e-6 for v in verts)
+                and abs(e.center().X - wall_step_x) < 1e-6
+            )
+
+        left_corner_step_top_edges = box.edges().filter_by(_is_left_corner_step_top_edge)
+        # Same OCCT precision-boundary issue as _LIP_CHAMFER/_BARRIER_CHAMFER:
+        # at exactly 4mm the fillet solver fails outright (confirmed 3.999
+        # succeeds, 4.0 doesn't); 1 micron under is unprintable at any real
+        # resolution.
+        fillet(left_corner_step_top_edges, radius=4 - 0.001)
 
         bottom_face = box.faces().sort_by(Axis.Z)[0]
         chamfer(bottom_face.edges(), length=BOTTOM_CHAMFER)
